@@ -966,8 +966,8 @@ install_main() {
 
         # not yet available on apt.mopidy.com, so install manually
         local arch=$(dpkg --print-architecture)
-        local gst_plugin_spotify_name="gst-plugin-spotify_0.14.0.alpha.1-1_${arch}.deb"
-        wget -q https://github.com/kingosticks/gst-plugins-rs-build/releases/download/gst-plugin-spotify_0.14.0-alpha.1-1/${gst_plugin_spotify_name}
+        local gst_plugin_spotify_name="gst-plugin-spotify_0.15.0.alpha.1-4_${arch}.deb"
+        wget -q https://github.com/kingosticks/gst-plugins-rs-build/releases/download/gst-plugin-spotify_0.15.0-alpha.1-4/${gst_plugin_spotify_name}
         ${apt_get} install ./${gst_plugin_spotify_name}
         sudo rm -f ${gst_plugin_spotify_name}
 
@@ -982,18 +982,15 @@ install_main() {
         sudo chmod 440 "${sudoers_mopidy}"
     fi
 
-    # prepare lgpio build for bullseye as the binaries are broken
-    local pip_install_options=""
-    if [ "${OS_VERSION_ID}" -le "11" ]; then
-        ${apt_get} install swig unzip
-        mkdir -p tmp && cd tmp && wget -q http://abyz.me.uk/lg/lg.zip && unzip lg.zip > /dev/null && cd lg && make > /dev/null && sudo make install > /dev/null
-        cd "${HOME_DIR}" && sudo rm -rf tmp > /dev/null
-        pip_install_options="--no-binary=lgpio"
-    fi
+    # always build lgpio as the pypi binaries are incomplete (armv6, python3.13) or broken (bullseye)
+    echo "Installing lgpio build dependecies..."
+    mkdir -p tmp && cd tmp && wget -q http://abyz.me.uk/lg/lg.zip && unzip lg.zip > /dev/null && cd lg && make && sudo make install
+    cd "${HOME_DIR}" && sudo rm -rf tmp > /dev/null
 
     # Install more required packages
     echo "Installing additional Python packages..."
-    ${pip_install} -r "${jukebox_dir}"/requirements.txt ${pip_install_options}
+    ${pip_install} -r "${jukebox_dir}"/requirements.txt
+
 
     samba_config
 
