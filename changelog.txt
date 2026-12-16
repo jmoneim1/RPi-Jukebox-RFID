@@ -1,0 +1,52 @@
+CHANGELOG - Phoniebox (2026-12-16)
+
+Setup: Pi Zero 2 WH, Bullseye 32-bit, RPi-Jukebox-RFID V2.
+
+1. Backup
+   - Full backup of ~/RPi-Jukebox-RFID taken before any change.
+   - Git branch for the strip-down: not confirmed yet.
+
+2. Bluetooth enabled
+   - Ran: sudo systemctl enable --now hciuart bluetooth
+   - /boot/config.txt not changed. Note: the line "dyoverlay=disable-bt"
+     is a typo and is ignored.
+   - Undo: sudo systemctl disable --now hciuart bluetooth
+
+3. BlueALSA built from source
+   - Not in Bullseye apt. Cloned arkq/bluez-alsa to ~/bluez-alsa,
+     built in ~/bluez-alsa/build with make -j1, then sudo make install.
+   - Build tools installed with apt: git autoconf automake libtool
+     pkg-config libasound2-dev libbluetooth-dev libdbus-1-dev
+     libglib2.0-dev libsbc-dev
+   - Undo: cd ~/bluez-alsa/build && sudo make uninstall
+
+4. bluealsa service set to speaker mode
+   - File: /etc/systemd/system/bluealsa.service.d/override.conf
+   - ExecStart=/usr/bin/bluealsad -S -p a2dp-sink
+   - Undo: sudo rm -r /etc/systemd/system/bluealsa.service.d
+           sudo systemctl daemon-reload && sudo systemctl disable --now bluealsa
+
+5. Phone paired and trusted
+   - Box name: "Phoniebox". Paired once with bluetoothctl and trusted,
+     so it reconnects on its own.
+
+6. Phone audio to speaker
+   - File: /etc/systemd/system/bluealsa-aplay.service
+   - Runs: bluealsa-aplay 00:00:00:00:00:00 (plays into the existing dmix)
+   - Tested: clear sound, phone volume buttons work, starts at boot.
+   - Undo: sudo systemctl disable --now bluealsa-aplay
+           sudo rm /etc/systemd/system/bluealsa-aplay.service
+
+7. Last source wins (phone and MPD)
+   - Script: /usr/local/bin/bt-pause-mpd.sh (backup: bt-pause-mpd.sh.bak)
+   - Service: /etc/systemd/system/bt-pause-mpd.service
+   - Phone starts: MPD is paused. MPD starts while phone plays: phone is
+     paused over Bluetooth (AVRCP). Checks once per second.
+   - Undo: sudo systemctl disable --now bt-pause-mpd
+           sudo rm /etc/systemd/system/bt-pause-mpd.service \
+                   /usr/local/bin/bt-pause-mpd.sh*
+
+Not changed: mpd, phoniebox-rfid-reader, phoniebox-gpio-control,
+lighttpd, /etc/asound.conf, /etc/mpd.conf, GPIO button config.
+
+Next: plan the new web app. Strip down unused repo folders on a git branch.
