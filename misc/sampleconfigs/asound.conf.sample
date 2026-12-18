@@ -1,0 +1,34 @@
+# Shared ALSA output (dmix) so MPD and phone audio can play together.
+# Card name: WM8960. Change "hw:wm8960soundcard" for other cards.
+defaults.pcm.rate_converter "samplerate"
+
+pcm.!default {
+    type asym
+    playback.pcm "playback"
+    capture.pcm "capture"
+}
+
+pcm.playback {
+    type plug
+    slave.pcm "dmixed"
+}
+
+pcm.capture {
+    type plug
+    slave.pcm "array"
+}
+
+pcm.dmixed {
+    type dmix
+    slave.pcm "hw:wm8960soundcard"
+    ipc_key 555555
+}
+
+pcm.array {
+    type dsnoop
+    slave {
+        pcm "hw:wm8960soundcard"
+        channels 2
+    }
+    ipc_key 666666
+}

@@ -1,0 +1,12 @@
+[Unit]
+Description=BlueALSA player (phone to speaker)
+After=bluealsa.service sound.target
+Requires=bluealsa.service
+
+[Service]
+ExecStart=%APLAY% 00:00:00:00:00:00
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

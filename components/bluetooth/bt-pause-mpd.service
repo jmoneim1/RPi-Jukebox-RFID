@@ -1,0 +1,10 @@
+[Unit]
+Description=Pause MPD when phone streams over Bluetooth
+After=bluealsa.service mpd.service
+
+[Service]
+ExecStart=/usr/local/bin/bt-pause-mpd.sh
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
