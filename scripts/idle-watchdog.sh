@@ -22,7 +22,7 @@ while [ $IDLETIME -gt 0 ]
 do
     #Read volume and player status
     PLAYERSTATUS=$(mpc status)
-    VOLPERCENT=$(echo -e "status\nclose" | nc.openbsd -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
+    VOLPERCENT=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
     sleep 1
     #Set shutdown time if box is not playing or volume is 0 and no idle shutdown time is set
     if { [ "$(echo "$PLAYERSTATUS" | grep -c "\[playing\]")" == "0" ] || [ $VOLPERCENT -eq "0" ]; } && [ -z "$(sudo atq -q i)" ]; 

@@ -1,164 +1,114 @@
 #!/bin/bash
+# All player logic in one place. Called from the web app, GPIO buttons and cards.
+# Usage:   ./playout_controls.sh -c=COMMAND [-v=VALUE] [-d=FOLDER]
+# Example: ./playout_controls.sh -c=setvolume -v=40
+# Commands: see the case list at the bottom.
 
-# This shell script contains all the functionality to control
-# playout and change volume and the like.
-# This script is called from the web app and the bash script.
-# The purpose is to have all playout logic in one place, this
-# makes further development and potential replacement of
-# the playout player easier.
-
-# Set the date and time of now
 NOW=`date +%Y-%m-%d.%H:%M:%S`
-
-# USAGE EXAMPLES:
-#
-# shutdown RPi:
-# ./playout_controls.sh -c=shutdown
-#
-# set volume to 80%
-# ./playout_controls.sh -c=setvolume -v=80
-#
-# VALID COMMANDS:
-# shutdown
-# shutdownsilent
-# shutdownafter
-# shutdownvolumereduction
-# reboot
-# scan
-# mute
-# setvolume
-# setmaxvolume
-# setstartupvolume
-# getstartupvolume
-# setvolumetostartup
-# setbootvolume
-# getbootvolume
-# setvolumetobootvolume
-# volumeup
-# volumedown
-# getchapters
-# getvolume
-# getmaxvolume
-# setvolstep
-# getvolstep
-# playerstop
-# playerstopafter
-# playernext
-# playerprev
-# playernextchapter
-# playerprevchapter
-# playerpause
-# playerpauseforce
-# playerplay
-# playerremove
-# playermoveup
-# playermovedown
-# playerreplay
-# playerrepeat
-# playershuffle
-# playlistclear
-# playlistaddplay
-# playlistadd
-# playlistappend
-# playlistreset
-# playsinglefile
-# getidletime
-# setidletime
-# disablewifi
-# enablewifi
-# togglewifi
-# recordstart
-# recordstop
-# recordplaylatest
-# readwifiipoverspeaker
-# bluetoothtoggle
-# switchaudioiface
-# sharedsyncfull
-# sharedsyncchangeonrfidscan
-
-# The absolute path to the folder which contains all the scripts.
-# Unless you are working with symlinks, leave the following line untouched.
 PATHDATA="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+LOG="${PATHDATA}/../logs/debug.log"
 
-#############################################################
-# $DEBUG TRUE|FALSE
-# Read debug logging configuration file
-. ${PATHDATA}/../settings/debugLogging.conf
+. "${PATHDATA}/../settings/debugLogging.conf"
 
-if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "########### SCRIPT playout_controls.sh ($NOW) ##" >> ${PATHDATA}/../logs/debug.log; fi
+dbg() {
+    if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "$1" >> "$LOG"; fi
+}
+dbg "########### SCRIPT playout_controls.sh ($NOW) ##"
 
-###########################################################
-# Read global configuration file (and create if not exists)
-# create the global configuration file from single files - if it does not exist
-if [ ! -f ${PATHDATA}/../settings/global.conf ]; then
-    . ${PATHDATA}/inc.writeGlobalConfig.sh
+# global config (create if missing)
+if [ ! -f "${PATHDATA}/../settings/global.conf" ]; then
+    . "${PATHDATA}/inc.writeGlobalConfig.sh"
 fi
-. ${PATHDATA}/../settings/global.conf
-###########################################################
+. "${PATHDATA}/../settings/global.conf"
 
-#################################
-# path to file storing the current volume level
-# this file does not need to exist
-# it will be created or deleted by this script
-VOLFILE=${PATHDATA}/../settings/Audio_Volume_Level
+# file that stores the volume while muted (exists only while muted)
+VOLFILE="${PATHDATA}/../settings/Audio_Volume_Level"
 
-# path to file storing the current audio iFace name
-IFACEFILE=${PATHDATA}/../settings/Audio_iFace_Name
+# read -c= -v= -d= from the command line
+. "${PATHDATA}/inc.readArgsFromCommandLine.sh"
+dbg "VAR COMMAND: ${COMMAND}"
+dbg "VAR VALUE: ${VALUE}"
 
 #############################################################
+# Helpers
 
-# Get args from command line (see Usage above)
-# Read the args passed on by the command line
-# see following file for details:
-. ${PATHDATA}/inc.readArgsFromCommandLine.sh
+mpd_send() { echo -e "$1\nclose" | nc -w 1 localhost 6600; }
+mpd_get()  { mpd_send status | grep -o -P "(?<=^$1: ).*"; }
+get_volume() { mpd_get volume; }
+set_volume() { mpd_send "setvol $1" > /dev/null; }
 
-if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "VAR COMMAND: ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "VAR VALUE: ${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
+# keep a volume between min and max limit
+clamp_volume() {
+    local v="$1"
+    [ "$v" -gt "$AUDIOVOLMAXLIMIT" ] && v="$AUDIOVOLMAXLIMIT"
+    [ "$v" -lt "$AUDIOVOLMINLIMIT" ] && v="$AUDIOVOLMINLIMIT"
+    echo "$v"
+}
 
-# Regex that declares commands for which the following code can be shortcut
-# and we can immediately jump to the switch-case statement. Increases execution
-# speed of these commands.
-shortcutCommands="^(setvolume|volumedown|volumeup|mute)$"
+# restore the volume if muted
+unmute() {
+    if [ -f "$VOLFILE" ]; then
+        set_volume "$(cat "$VOLFILE")"
+        rm -f "$VOLFILE"
+    fi
+}
 
-autohotspot_service='autohotspot.service'
+# save play position, clear playlist, switch shuffle off
+save_and_clear() {
+    "${PATHDATA}/resume_play.sh" -c=savepos && mpc clear
+    if [ "$(mpd_get random)" == "1" ]; then mpc random off; fi
+}
 
-# Run the code from this block only, if the current command is not in "shortcutCommands"
-if [[ ! "$COMMAND" =~ $shortcutCommands ]]
-then
+apt_busy() {
+    local f
+    for f in /var/lib/apt/lists/lock /var/lib/dpkg/lock /var/cache/apt/archives/lock; do
+        sudo lsof "$f" > /dev/null 2>&1 && return 0
+    done
+    return 1
+}
+wait_for_apt() { while apt_busy; do sleep 5; done; }
 
-    function dbg {
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then
-            echo "$1" >> ${PATHDATA}/../logs/debug.log;
-        fi
-    }
+# volume up (+1) or down (-1), $VALUE = number of steps
+change_volume() {
+    local dir="$1"
+    # is a change allowed while not playing?
+    if [ "$dir" == "1" ]; then blocked="^(FALSE|OnlyDown)$"; else blocked="^(FALSE|OnlyUp)$"; fi
+    if [[ "$VOLCHANGEIDLE" =~ $blocked ]]; then
+        [ "$(mpd_get state)" != "play" ] && exit 1
+    fi
+    if [ -f "$VOLFILE" ]; then unmute; return; fi
+    [ -z "$VALUE" ] && VALUE=1
+    local cur="$(get_volume)"
+    cur="${cur:-0}"
+    local new=$((cur + dir * AUDIOVOLCHANGESTEP * VALUE))
+    new="$(clamp_volume "$new")"
+    dbg "   volume $cur -> $new"
+    set_volume "$new"
+}
 
-    function sec_to_ms() {
+#############################################################
+# Chapter info (only needed for the three chapter commands)
+
+if [[ "$COMMAND" =~ ^(getchapters|playerprevchapter|playernextchapter)$ ]]; then
+
+    sec_to_ms() {
         SECONDSPART="$(cut -d '.' -f 1 <<< "$1")"
         MILLISECONDSPART="$(cut -d '.' -f 2 <<< "$1")"
         MILLISECONDSPART_NORMALIZED="$(echo "$MILLISECONDSPART" | cut -c1-3 | sed 's/^0*//')"
-
-        if [[ "" == "$SECONDSPART" ]]; then
-            SECONDSPART="0"
-        fi
-
-        if [[ "" == "$MILLISECONDSPART_NORMALIZED" ]]; then
-            MILLISECONDSPART_NORMALIZED="0"
-        fi
+        [ "" == "$SECONDSPART" ] && SECONDSPART="0"
+        [ "" == "$MILLISECONDSPART_NORMALIZED" ] && MILLISECONDSPART_NORMALIZED="0"
         echo "$((${SECONDSPART} * 1000 + ${MILLISECONDSPART_NORMALIZED}))"
     }
 
-    AUDIO_FOLDERS_PATH=$(cat "${PATHDATA}/../settings/Audio_Folders_Path")
-
-    CURRENT_SONG_INFO=$(echo -e "currentsong\nclose" | nc -w 1 localhost 6600)
+    CURRENT_SONG_INFO=$(mpd_send currentsong)
     CURRENT_SONG_FILE=$(echo "$CURRENT_SONG_INFO" | grep -o -P '(?<=file: ).*')
-    CURRENT_SONG_FILE_ABS="${AUDIO_FOLDERS_PATH}/${CURRENT_SONG_FILE}"
-    dbg "current file: $CURRENT_SONG_FILE_ABS"
-
+    CURRENT_SONG_FILE_ABS="${AUDIOFOLDERSPATH}/${CURRENT_SONG_FILE}"
     CURRENT_SONG_DIR="$(dirname -- "$CURRENT_SONG_FILE_ABS")"
     CURRENT_SONG_BASENAME="$(basename -- "${CURRENT_SONG_FILE_ABS}")"
     CURRENT_SONG_FILE_EXT="${CURRENT_SONG_BASENAME##*.}"
-    CURRENT_SONG_ELAPSED=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=elapsed: ).*')
-    CURRENT_SONG_DURATION=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=duration: ).*')
+    STATUS=$(mpd_send status)
+    CURRENT_SONG_ELAPSED=$(echo "$STATUS" | grep -o -P '(?<=elapsed: ).*')
+    CURRENT_SONG_DURATION=$(echo "$STATUS" | grep -o -P '(?<=duration: ).*')
 
     CHAPTERS_FILE="${CURRENT_SONG_DIR}/${CURRENT_SONG_BASENAME%.*}.chapters.json"
     dbg "chapters file: $CHAPTERS_FILE"
@@ -168,24 +118,18 @@ then
     else
         CHAPTER_SUPPORT_FOR_EXTENSION="0"
     fi
-    dbg "chapters for extension enabled: $CHAPTER_SUPPORT_FOR_EXTENSION"
-
 
     if [ "$(printf "${CURRENT_SONG_DURATION}\n${CHAPTERMINDURATION}\n" | sort -g | head -n1)" == "${CHAPTERMINDURATION}" ]; then
         CHAPTER_SUPPORT_FOR_DURATION="1"
     else
         CHAPTER_SUPPORT_FOR_DURATION="0"
     fi
-    dbg "chapters for duration enabled: $CHAPTER_SUPPORT_FOR_DURATION"
+    dbg "chapters: extension=$CHAPTER_SUPPORT_FOR_EXTENSION duration=$CHAPTER_SUPPORT_FOR_DURATION"
 
     if [ "${CHAPTER_SUPPORT_FOR_EXTENSION}${CHAPTER_SUPPORT_FOR_DURATION}" == "11" ]; then
         if ! [ -f "${CHAPTERS_FILE}" ]; then
-            CHAPTERS_COUNT="0"
-            dbg "chaptes file does not exist - export triggered"
+            dbg "chapters file does not exist - export triggered"
             ffprobe -i "${CURRENT_SONG_FILE_ABS}" -print_format json -show_chapters -loglevel error > "${CHAPTERS_FILE}" &
-        else
-            CHAPTERS_COUNT="$(grep  '"id":' "${CHAPTERS_FILE}" | wc -l )"
-            dbg "chapters file does exist, chapter count: $CHAPTERS_COUNT"
         fi
 
         CHAPTER_START_TIMES="$( ( echo -e $CURRENT_SONG_ELAPSED & grep 'start_time' "$CHAPTERS_FILE" | cut -d '"' -f 4 | sed 's/000$//') | sort -V)"
@@ -199,955 +143,310 @@ then
             PREV_CHAPTER_START=$(grep "$CURRENT_SONG_ELAPSED" -B 2 <<< "$CHAPTER_START_TIMES" | head -n1)
             CURRENT_CHAPTER_START=$(grep "$CURRENT_SONG_ELAPSED" -B 1 <<< "$CHAPTER_START_TIMES" | head -n1)
         fi
-
         NEXT_CHAPTER_START=$(grep "$CURRENT_SONG_ELAPSED" -A 1 <<< "$CHAPTER_START_TIMES" | tail -n1)
     fi
+fi
 
-    # SHUFFLE_STATUS=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=random: ).*')
-fi # END COMMANDS SHORTCUT
+#############################################################
+# Commands
 
 case $COMMAND in
     shutdown)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        while :
-        do
-            apt=1
-            sudo lsof /var/lib/apt/lists/lock > /dev/null
-            apt=$(($apt * $?))
-            sudo lsof /var/lib/dpkg/lock > /dev/null
-            apt=$(($apt * $?))
-            sudo lsof /var/cache/apt/archives/lock > /dev/null
-            apt=$(($apt * $?))
-            if [ $apt -eq 0 ]; then
-                sleep 5
-            else
-                break
-            fi
-        done
-        ${PATHDATA}/resume_play.sh -c=savepos && mpc clear
-        #remove shuffle mode if active
-        SHUFFLE_STATUS=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=random: ).*')
-        if [ "$SHUFFLE_STATUS" == 1 ] ; then  mpc random off; fi
+        wait_for_apt
+        save_and_clear
         sleep 1
-        /usr/bin/mpg123 ${PATHDATA}/../shared/shutdownsound.mp3
+        /usr/bin/mpg123 "${PATHDATA}/../shared/shutdownsound.mp3"
         sleep 3
         ${POWEROFFCMD}
         ;;
     shutdownsilent)
-        # doesn't play a shutdown sound
-        while :
-        do
-            apt=1
-            sudo lsof /var/lib/apt/lists/lock > /dev/null
-            apt=$(($apt * $?))
-            sudo lsof /var/lib/dpkg/lock > /dev/null
-            apt=$(($apt * $?))
-            sudo lsof /var/cache/apt/archives/lock > /dev/null
-            apt=$(($apt * $?))
-            if [ $apt -eq 0 ]; then
-                sleep 5
-            else
-                break
-            fi
-        done
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        ${PATHDATA}/resume_play.sh -c=savepos && mpc clear
-        #remove shuffle mode if active
-        SHUFFLE_STATUS=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=random: ).*')
-        if [ "$SHUFFLE_STATUS" == 1 ] ; then  mpc random off; fi
+        wait_for_apt
+        save_and_clear
         ${POWEROFFCMD}
         ;;
+    reboot)
+        save_and_clear
+        sudo reboot
+        ;;
     shutdownafter)
-        # remove shutdown times if existent
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        for i in `sudo atq -q t | awk '{print $1}'`;do sudo atrm $i;done
-        # -c=shutdownafter -v=0 is to remove the shutdown timer
-        if [ ${VALUE} -gt 0 ];
-        then
-            # shutdown pi after ${VALUE} minutes
+        # -v=0 removes the timer
+        for i in `sudo atq -q t | awk '{print $1}'`; do sudo atrm $i; done
+        if [ "${VALUE:-0}" -gt 0 ]; then
             echo "${PATHDATA}/playout_controls.sh -c=shutdownsilent" | at -q t now + ${VALUE} minute
         fi
         ;;
-	shutdownvolumereduction)
-	    if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # remove existing volume and shutdown commands
-		for i in `sudo atq -q r | awk '{print $1}'`;do sudo atrm $i;done
-		for i in `sudo atq -q q | awk '{print $1}'`;do sudo atrm $i;done
-		# get current volume in percent
-		VOLPERCENT=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
-		# divide current volume by 10 to get a step size for reducing the volume
-		VOLSTEP=`expr $((VOLPERCENT / 10))`;
-		# divide VALUE by 10, volume will be reduced every TIMESTEP minutes (e.g. for a value of "30" it will be every "3" minutes)
-		TIMESTEP=`expr $((VALUE / 10))`;
-		# loop 10 times to reduce the volume by VOLSTEP every TIMESTEP minutes
-		for i in $(seq 1 10); do
-			VOLPERCENT=`expr ${VOLPERCENT} - ${VOLSTEP}`; echo "${PATHDATA}/playout_controls.sh -c=setvolume -v="$VOLPERCENT | at -q r now + `expr $(((i * TIMESTEP)-1))` minute;
-		done
-		# schedule shutdown after VALUE minutes
-        if [ ${VALUE} -gt 0 ];
-        then
-			# schedule shutdown after VALUE minutes
-			echo "${PATHDATA}/playout_controls.sh -c=shutdownsilent" | at -q q now + ${VALUE} minute
-		fi
-		;;
-    reboot)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        ${PATHDATA}/resume_play.sh -c=savepos && mpc clear
-        #remove shuffle mode if active
-        SHUFFLE_STATUS=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=random: ).*')
-        if [ "$SHUFFLE_STATUS" == 1 ] ; then  mpc random off; fi
-        sudo reboot
+    shutdownvolumereduction)
+        # lower the volume in 10 steps, then shut down after VALUE minutes
+        for i in `sudo atq -q r | awk '{print $1}'`; do sudo atrm $i; done
+        for i in `sudo atq -q q | awk '{print $1}'`; do sudo atrm $i; done
+        VOLPERCENT="$(get_volume)"
+        VOLSTEP=$((VOLPERCENT / 10))
+        TIMESTEP=$((${VALUE:-0} / 10))
+        for i in $(seq 1 10); do
+            VOLPERCENT=$((VOLPERCENT - VOLSTEP))
+            echo "${PATHDATA}/playout_controls.sh -c=setvolume -v=${VOLPERCENT}" | at -q r now + $((i * TIMESTEP - 1)) minute
+        done
+        if [ "${VALUE:-0}" -gt 0 ]; then
+            echo "${PATHDATA}/playout_controls.sh -c=shutdownsilent" | at -q q now + ${VALUE} minute
+        fi
         ;;
     scan)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        ${PATHDATA}/resume_play.sh -c=savepos && mpc clear
-        #remove shuffle mode if active
-        SHUFFLE_STATUS=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=random: ).*')
-        if [ "$SHUFFLE_STATUS" == 1 ] ; then  mpc random off; fi
-        sudo systemctl stop mopidy
-        sudo mopidyctl local scan
-        sudo systemctl start mopidy
+        # look for new or changed music files
+        mpc update
         ;;
     mute)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} | VOLUMEMANAGER:${VOLUMEMANAGER}" >> ${PATHDATA}/../logs/debug.log; fi
-        if [ ! -f $VOLFILE ]; then
-            # $VOLFILE does NOT exist == audio on
-            # read volume in percent and write to $VOLFILE
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sget \'$AUDIOIFACENAME\' | grep -Po -m 1 '(?<=\[)[^]]*(?=%])' > $VOLFILE
-            else
-                # manage volume with mpd
-                echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*' > $VOLFILE
-            fi
-            # set volume to 0%
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' 0%
-            else
-                # manage volume with mpd
-                echo -e setvol 0\\nclose | nc -w 1 localhost 6600
-            fi
+        # toggle: mute stores the volume in $VOLFILE, unmute restores it
+        if [ ! -f "$VOLFILE" ]; then
+            get_volume > "$VOLFILE"
+            set_volume 0
         else
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            else
-                # manage volume with mpd
-                echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            fi
-            # delete $VOLFILE
-            rm -f $VOLFILE
+            unmute
         fi
         ;;
     setvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} | VOLUMEMANAGER:${VOLUMEMANAGER}" >> ${PATHDATA}/../logs/debug.log; fi
-        #increase volume only if VOLPERCENT is below the max volume limit and above min volume limit
-        if [ ${VALUE} -le $AUDIOVOLMAXLIMIT ] && [ ${VALUE} -ge $AUDIOVOLMINLIMIT ];
-        then
-            # set volume level in percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' $VALUE%
-            else
-                # manage volume with mpd
-                echo -e setvol $VALUE\\nclose | nc -w 1 localhost 6600
-            fi
-        else
-            if [ ${VALUE} -gt $AUDIOVOLMAXLIMIT ];
-            then
-                # if we are over the max volume limit, set the volume to maxvol
-                if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                    # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                    amixer sset \'$AUDIOIFACENAME\' $AUDIOVOLMAXLIMIT%
-                else
-                    # manage volume with mpd
-                    echo -e setvol $AUDIOVOLMAXLIMIT\\nclose | nc -w 1 localhost 6600
-                fi
-            fi
-            if [ ${VALUE} -lt $AUDIOVOLMINLIMIT ];
-            then
-                # if we are unter the min volume limit, set the volume to minvol
-                if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                    # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                    amixer sset \'$AUDIOIFACENAME\' $AUDIOVOLMINLIMIT%
-                else
-                    # manage volume with mpd
-                    echo -e setvol $AUDIOVOLMINLIMIT\\nclose | nc -w 1 localhost 6600
-                fi
-            fi
-        fi
+        set_volume "$(clamp_volume "$VALUE")"
         ;;
     volumeup)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        #check for volume change during idle
-        if [ $VOLCHANGEIDLE == "FALSE" ] || [ $VOLCHANGEIDLE == "OnlyDown" ];
-        then
-            PLAYSTATE=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=state: ).*')
-            if [ "$PLAYSTATE" != "play" ]
-            then
-                #Volume change is not allowed - leave program
-                exit 1
-            fi
-        fi
-        if [ ! -f $VOLFILE ]; then
-            if [ -z ${VALUE} ]; then
-                VALUE=1
-            fi
-            # $VOLFILE does NOT exist == audio on
-            # read volume in percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                VOLPERCENT=`amixer sget \'$AUDIOIFACENAME\' | grep -Po -m 1 '(?<=\[)[^]]*(?=%])'`
-            else
-                # manage volume with mpd
-                VOLPERCENT=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
-            fi
-            # increase by $AUDIOVOLCHANGESTEP
-            VOLPERCENT=`expr ${VOLPERCENT} + \( ${AUDIOVOLCHANGESTEP} \* ${VALUE} \)`
-            if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   VOLPERCENT:${VOLPERCENT} | VOLUMEMANAGER:${VOLUMEMANAGER}" >> ${PATHDATA}/../logs/debug.log; fi
-            #increase volume only if VOLPERCENT is below the max volume limit
-            if [ $VOLPERCENT -le $AUDIOVOLMAXLIMIT ];
-            then
-                # set volume level in percent
-                if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                    # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                    amixer sset \'$AUDIOIFACENAME\' ${VOLPERCENT}%
-                else
-                    # manage volume with mpd
-                    echo -e setvol +$VOLPERCENT\\nclose | nc -w 1 localhost 6600
-                fi
-            else
-                # if we are over the max volume limit, set the volume to maxvol
-                if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                    # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                    amixer sset \'$AUDIOIFACENAME\' ${AUDIOVOLMAXLIMIT}%
-                else
-                    # manage volume with mpd
-                    echo -e setvol $AUDIOVOLMAXLIMIT\\nclose | nc -w 1 localhost 6600
-                fi
-            fi
-        else
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            else
-                # manage volume with mpd
-                echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            fi
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
+        change_volume 1
         ;;
     volumedown)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        #check for volume change during idle
-        if [ $VOLCHANGEIDLE == "FALSE" ] || [ $VOLCHANGEIDLE == "OnlyUp" ];
-        then
-            PLAYSTATE=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=state: ).*')
-            if [ "$PLAYSTATE" != "play" ]
-            then
-                #Volume change is not allowed - leave program
-                exit 1
-            fi
-        fi
-        if [ ! -f $VOLFILE ]; then
-            if [ -z ${VALUE} ]; then
-                VALUE=1
-            fi
-            # $VOLFILE does NOT exist == audio on
-            # read volume in percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                VOLPERCENT=`amixer sget \'$AUDIOIFACENAME\' | grep -Po -m 1 '(?<=\[)[^]]*(?=%])'`
-            else
-                # manage volume with mpd
-                VOLPERCENT=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
-            fi
-            # decrease by $AUDIOVOLCHANGESTEP
-            VOLPERCENT=`expr ${VOLPERCENT} - \( ${AUDIOVOLCHANGESTEP} \* ${VALUE} \)`
-            if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   VOLPERCENT:${VOLPERCENT} | VOLUMEMANAGER:${VOLUMEMANAGER}" >> ${PATHDATA}/../logs/debug.log; fi
-            #decrease volume only if VOLPERCENT is above the min volume limit
-            if [ $VOLPERCENT -ge $AUDIOVOLMINLIMIT ];
-            then
-                # set volume level in percent
-                if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                    # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                    amixer sset \'$AUDIOIFACENAME\' ${VOLPERCENT}%
-                else
-                    # manage volume with mpd
-                    echo -e setvol +$VOLPERCENT\\nclose | nc -w 1 localhost 6600
-                fi
-            else
-                # if we are below the min volume limit, set the volume to minvol
-                if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                    # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                    amixer sset \'$AUDIOIFACENAME\' ${AUDIOVOLMINLIMIT}%
-                else
-                    # manage volume with mpd
-                    echo -e setvol $AUDIOVOLMINLIMIT\\nclose | nc -w 1 localhost 6600
-                fi
-            fi
-        else
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            else
-                # manage volume with mpd
-                echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            fi
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
+        change_volume -1
+        ;;
+    getvolume)
+        get_volume
         ;;
     getchapters)
         if [ -f "${CHAPTERS_FILE}" ]; then cat "${CHAPTERS_FILE}"; fi
         ;;
-    getvolume)
-        # read volume in percent
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "#  ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            VOLPERCENT=`amixer sget \'$AUDIOIFACENAME\' | grep -Po -m 1 '(?<=\[)[^]]*(?=%])'`
-        else
-            # manage volume with mpd
-            VOLPERCENT=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
-        fi
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   VOLPERCENT:${VOLPERCENT} | VOLUMEMANAGER:${VOLUMEMANAGER}" >> ${PATHDATA}/../logs/debug.log; fi
-        echo $VOLPERCENT
-        ;;
     setmaxvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # read volume in percent
-        if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            VOLPERCENT=`amixer sget \'$AUDIOIFACENAME\' | grep -Po -m 1 '(?<=\[)[^]]*(?=%])'`
-        else
-            # manage volume with mpd
-            VOLPERCENT=$(echo -e status\\nclose | nc -w 1 localhost 6600 | grep -o -P '(?<=volume: ).*')
+        # lower the current and startup volume if they are above the new limit
+        if [ "$(get_volume)" -gt "${VALUE}" ]; then set_volume "${VALUE}"; fi
+        if [ "${AUDIOVOLSTARTUP}" -gt "${VALUE}" ]; then
+            echo "$VALUE" > "${PATHDATA}/../settings/Startup_Volume"
         fi
-        # if volume of the box is greater than wanted maxvolume, set volume to maxvolume
-        if [ $VOLPERCENT -gt ${VALUE} ];
-        then
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' ${VALUE}%
-            else
-                # manage volume with mpd
-                echo -e setvol ${VALUE} | nc -w 1 localhost 6600
-            fi
-        fi
-        # if startupvolume is greater than wanted maxvolume, set startupvolume to maxvolume
-        if [ ${AUDIOVOLSTARTUP} -gt ${VALUE} ];
-        then
-            # write new value to file
-            echo "$VALUE" > ${PATHDATA}/../settings/Startup_Volume
-        fi
-        # write new value to file
-        echo "$VALUE" > ${PATHDATA}/../settings/Max_Volume_Limit
-        # create global config file because individual setting got changed
-        . ${PATHDATA}/inc.writeGlobalConfig.sh
+        echo "$VALUE" > "${PATHDATA}/../settings/Max_Volume_Limit"
+        . "${PATHDATA}/inc.writeGlobalConfig.sh"
         ;;
     getmaxvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
         echo $AUDIOVOLMAXLIMIT
         ;;
     setvolstep)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # write new value to file
-        echo "$VALUE" > ${PATHDATA}/../settings/Audio_Volume_Change_Step
-        # create global config file because individual setting got changed
-        . ${PATHDATA}/inc.writeGlobalConfig.sh
+        echo "$VALUE" > "${PATHDATA}/../settings/Audio_Volume_Change_Step"
+        . "${PATHDATA}/inc.writeGlobalConfig.sh"
         ;;
     getvolstep)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
         echo $AUDIOVOLCHANGESTEP
         ;;
     setstartupvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # if value is greater than wanted maxvolume, set value to maxvolume
-        if [ ${VALUE} -gt $AUDIOVOLMAXLIMIT ];
-        then
-            VALUE=$AUDIOVOLMAXLIMIT;
-        fi
-        # write new value to file
-        echo "$VALUE" > ${PATHDATA}/../settings/Startup_Volume
-        # create global config file because individual setting got changed
-        . ${PATHDATA}/inc.writeGlobalConfig.sh
+        [ "${VALUE}" -gt "$AUDIOVOLMAXLIMIT" ] && VALUE=$AUDIOVOLMAXLIMIT
+        echo "$VALUE" > "${PATHDATA}/../settings/Startup_Volume"
+        . "${PATHDATA}/inc.writeGlobalConfig.sh"
         ;;
     getstartupvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
         echo ${AUDIOVOLSTARTUP}
         ;;
     setvolumetostartup)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # check if startup-volume is disabled
-        if [ "${AUDIOVOLSTARTUP}" == 0 ]; then
-            exit 1
-        else
-            # set volume level in percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' ${AUDIOVOLSTARTUP}%
-            else
-                # manage volume with mpd
-                echo -e setvol ${AUDIOVOLSTARTUP}\\nclose | nc -w 1 localhost 6600
-            fi
-
-        fi
+        # 0 = disabled
+        if [ "${AUDIOVOLSTARTUP}" == 0 ]; then exit 1; fi
+        set_volume "${AUDIOVOLSTARTUP}"
         ;;
     setbootvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # if value is greater than wanted maxvolume, set value to maxvolume
-        if [ ${VALUE} -gt $AUDIOVOLMAXLIMIT ];
-        then
-            VALUE=$AUDIOVOLMAXLIMIT;
-        fi
-        # write new value to file
-        echo "$VALUE" > ${PATHDATA}/../settings/Volume_Boot
-        # create global config file because individual setting got changed
-        . ${PATHDATA}/inc.writeGlobalConfig.sh
+        [ "${VALUE}" -gt "$AUDIOVOLMAXLIMIT" ] && VALUE=$AUDIOVOLMAXLIMIT
+        echo "$VALUE" > "${PATHDATA}/../settings/Volume_Boot"
+        . "${PATHDATA}/inc.writeGlobalConfig.sh"
         ;;
     getbootvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
         echo ${AUDIOVOLBOOT}
         ;;
     setvolumetobootvolume)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # check if startup-volume is disabled
-        if [ "${AUDIOVOLBOOT}" == 0 ]; then
-            exit 1
-        else
-            # set volume level in percent
-            if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-                # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-                amixer sset \'$AUDIOIFACENAME\' ${AUDIOVOLBOOT}%
-            else
-                # manage volume with mpd
-                echo -e setvol ${AUDIOVOLBOOT}\\nclose | nc -w 1 localhost 6600
-            fi
-
-        fi
+        if [ "${AUDIOVOLBOOT}" == 0 ]; then exit 1; fi
+        set_volume "${AUDIOVOLBOOT}"
         ;;
     playerstop)
-        # stop the player
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        ${PATHDATA}/resume_play.sh -c=savepos && mpc stop
-        #if [ -e $AUDIOFOLDERSPATH/playing.txt ]
-        #then
-        #    sudo rm $AUDIOFOLDERSPATH/playing.txt
-        #fi
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "remove playing.txt" >> ${PATHDATA}/../logs/debug.log; fi
+        "${PATHDATA}/resume_play.sh" -c=savepos && mpc stop
         ;;
     playerstopafter)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # remove playerstop timer if existent
-        for i in `sudo atq -q s | awk '{print $1}'`;do sudo atrm $i;done
-        # stop player after ${VALUE} minutes
-        if [ ${VALUE} -gt 0 ];
-        then
+        for i in `sudo atq -q s | awk '{print $1}'`; do sudo atrm $i; done
+        if [ "${VALUE:-0}" -gt 0 ]; then
             echo "${PATHDATA}/resume_play.sh -c=savepos && mpc stop" | at -q s now + ${VALUE} minute
         fi
         ;;
     playernext)
-        # play next track in playlist (==folder)
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-
+        unmute
         mpc next
         ;;
     playerprev)
-        # play previous track in playlist (==folder)
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-
+        unmute
         mpc prev
         ;;
     playerprevchapter)
         CURRENT_SONG_ELAPSED_MS=$(sec_to_ms "$CURRENT_SONG_ELAPSED")
         CURRENT_CHAPTER_START_MS=$(sec_to_ms "$CURRENT_CHAPTER_START")
-        CHAPTER_DIFF_ELAPSED_CURRENT_MS=$(($CURRENT_SONG_ELAPSED_MS-$CURRENT_CHAPTER_START_MS))
-
-        # if elapsed - current > 5.000 => seek current chapter
-        # if elapsed - current <= 5.000 => seek prev chapter
-        # if prev === 0.000 && elapsed < 5.000 => prev track? (don't do that)
-        if [ "$CHAPTER_DIFF_ELAPSED_CURRENT_MS" -gt 5000 ]; then
-          dbg "chapter is already running for longer, seek to current chapter: $SEEK_POS"
-          echo -e "seekcur $CURRENT_CHAPTER_START\nclose" | nc -w 1 localhost 6600
+        DIFF_MS=$((CURRENT_SONG_ELAPSED_MS - CURRENT_CHAPTER_START_MS))
+        # more than 5 s into the chapter: go to its start, else to the previous one
+        if [ "$DIFF_MS" -gt 5000 ]; then
+            dbg "seek to current chapter: $CURRENT_CHAPTER_START"
+            mpd_send "seekcur $CURRENT_CHAPTER_START" > /dev/null
         else
-          dbg "chapter just started, seek to prev chapter $PREV_CHAPTER_START"
-          echo -e "seekcur $PREV_CHAPTER_START\nclose" | nc -w 1 localhost 6600
+            dbg "seek to previous chapter: $PREV_CHAPTER_START"
+            mpd_send "seekcur $PREV_CHAPTER_START" > /dev/null
         fi
         ;;
     playernextchapter)
-        # if next === elapsed => next track
         if ! [ "$NEXT_CHAPTER_START" == "$CURRENT_SONG_ELAPSED" ]; then
-          dbg "next chapter $NEXT_CHAPTER_START"
-          echo -e "seekcur $NEXT_CHAPTER_START\nclose" | nc -w 1 localhost 6600
+            dbg "next chapter $NEXT_CHAPTER_START"
+            mpd_send "seekcur $NEXT_CHAPTER_START" > /dev/null
         else
-          dbg "next chapter not available, last chapter already playing"
+            dbg "last chapter already playing"
         fi
         ;;
     playerrewind)
-        # play the first track in playlist (==folder)
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-
-	      mpc play 1
+        # first track of the playlist
+        unmute
+        mpc play 1
         ;;
     playerpause)
-        # toggle current track
-        # mpc knows "pause", which pauses only, and "toggle" which pauses and unpauses, whatever is needed
-        # Why on earth has this been called pause instead of toggle? :-)
-
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
+        # toggle pause/play
+        unmute
         mpc toggle
         ;;
     playerpauseforce)
-        # pause current track with optional delay
-        if [ -n ${VALUE} ];
-        then
-	       /bin/sleep $VALUE
-        fi
-        PLAYSTATE=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=state: ).*')
-        # Only pause when currently playing
-        # Otherwise mpc might go from "stopped" back to "pause", causing inconsitency as there is nothing to "resume"
-        if [ "$PLAYSTATE" == "play" ]
-        then
-            mpc pause
-        fi
+        # pause, only if playing. -v=SECONDS waits first
+        if [ -n "${VALUE}" ]; then /bin/sleep "$VALUE"; fi
+        if [ "$(mpd_get state)" == "play" ]; then mpc pause; fi
         ;;
     playerplay)
-        # play / resume current track
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "Attempting to play: $VALUE" >> ${PATHDATA}/../logs/debug.log; fi
-        # May be called with e.g. -v=1 to start a track in the middle of the playlist.
-        # Note: the numbering of the tracks starts with 0, so -v=1 starts the second track
-        # of the playlist
-        # Another note: "mpc play 1" starts the first track (!)
-
-        # Change some settings according to current folder IF the folder.conf exists
-        . ${PATHDATA}/inc.settingsFolderSpecific.sh
-
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-
-        # No checking for resume if the audio is paused, just unpause it
-        PLAYSTATE=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=state: ).*')
-        if [ "$PLAYSTATE" == "pause" ]
-        then
-            echo -e "play $VALUE\nclose" | nc -w 1 localhost 6600
+        # play / resume. -v=N starts track N of the playlist
+        . "${PATHDATA}/inc.settingsFolderSpecific.sh"
+        unmute
+        if [ "$(mpd_get state)" == "pause" ]; then
+            mpd_send "play $VALUE" > /dev/null
         else
-            #${PATHDATA}/resume_play.sh -c=resume -v=$VALUE
             mpc play $VALUE
         fi
         ;;
     playerremove)
-        # remove selected song position
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "Attempting to remove: $VALUE" >> ${PATHDATA}/../logs/debug.log; fi
-
-        # Change some settings according to current folder IF the folder.conf exists
-        . ${PATHDATA}/inc.settingsFolderSpecific.sh
-
+        . "${PATHDATA}/inc.settingsFolderSpecific.sh"
         mpc del $VALUE
         ;;
     playermoveup)
-        # remove selected song position
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "Attempting to move: $VALUE" >> ${PATHDATA}/../logs/debug.log; fi
-
-        # Change some settings according to current folder IF the folder.conf exists
-        . ${PATHDATA}/inc.settingsFolderSpecific.sh
-
+        . "${PATHDATA}/inc.settingsFolderSpecific.sh"
         mpc move $(($VALUE)) $(($VALUE-1))
         ;;
     playermovedown)
-        # remove selected song position
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "Attempting to move: $VALUE" >> ${PATHDATA}/../logs/debug.log; fi
-
-        # Change some settings according to current folder IF the folder.conf exists
-        . ${PATHDATA}/inc.settingsFolderSpecific.sh
-
+        . "${PATHDATA}/inc.settingsFolderSpecific.sh"
         mpc move $(($VALUE)) $(($VALUE+1))
         ;;
     playerseek)
-        # jumps back and forward in track.
-        # Usage: ./playout_controls.sh -c=playerseek -v=+15 to jump 15 seconds ahead
-        #        ./playout_controls.sh -c=playerseek -v=-10 to jump 10 seconds back
-        # Note: Not using "mpc seek" here as it fails if one tries to jump ahead of the beginning of the track
-        # (e.g. "mpc seek -15" executed at an elapsed time of 10 seconds let the player hang).
-        # mpd seekcur can handle this.
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-
-        # if value does not start with + or - (relative seek), perform an absolute seek
+        # -v=+15 / -v=-10 relative, -v=120 absolute (seconds)
+        unmute
         if [[ $VALUE =~ ^[0-9] ]]; then
-          # seek absolute position
-          echo -e "seekcur $VALUE\nclose" | nc -w 1 localhost 6600
+            mpd_send "seekcur $VALUE" > /dev/null
         else
-          # Seek negative value doesn't work in mpd anymore.
-          # solution taken from: https://github.com/MiczFlor/RPi-Jukebox-RFID/issues/1031
-          # if there are issues, please comment in that thread
-          CUR_POS=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=elapsed: ).*' | awk '{print int($1)}')
-          NEW_POS=$(($CUR_POS + $VALUE))
-          echo -e "seekcur $NEW_POS\nclose" | nc -w 1 localhost 6600
+            CUR_POS=$(mpd_get elapsed | awk '{print int($1)}')
+            NEW_POS=$((CUR_POS + VALUE))
+            mpd_send "seekcur $NEW_POS" > /dev/null
         fi
         ;;
     playerreplay)
-        # start the playing track from beginning
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
+        unmute
         mpc seek 0
         ;;
     playerrepeat)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} value:${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
-        # repeats a single track or a playlist.
-        # Remark: If "single" is "on" but "repeat" is "off", the playout stops after the current song.
-        # This command may be called with ./playout_controls.sh -c=playerrepeat -v=single, playlist or off
-
+        # -v=single | playlist | off
         case ${VALUE} in
-            single)
-                mpc repeat on
-                mpc single on
-                ;;
-            playlist)
-                mpc repeat on
-                mpc single off
-                ;;
-            *)
-                mpc repeat off
-                mpc single off
-                ;;
+            single)   mpc repeat on;  mpc single on ;;
+            playlist) mpc repeat on;  mpc single off ;;
+            *)        mpc repeat off; mpc single off ;;
         esac
         ;;
     playershuffle)
-        # toogles shuffle mode on/off (not only the current playlist but for the whole mpd)
-        # this is why a check if "random on" has to be done for shutdown and reboot
-        # This command may be called with ./playout_controls.sh -c=playershuffle
         mpc shuffle
         ;;
     playlistclear)
-        # clear playlist
-        ${PATHDATA}/resume_play.sh -c=savepos
+        "${PATHDATA}/resume_play.sh" -c=savepos
         mpc clear
         ;;
     playlistaddplay)
-        # add to playlist (and play)
-        # this command clears the playlist, loads a new playlist and plays it. It also handles the resume play feature.
-        # FOLDER = rel path from audiofolders
-        # VALUE = name of playlist
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   playlistaddplay playlist name VALUE: $VALUE" >> ${PATHDATA}/../logs/debug.log; fi
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   playlistaddplay FOLDER: $FOLDER" >> ${PATHDATA}/../logs/debug.log; fi
-
-        # NEW VERSION:
-        # Read the current config file (include will execute == read)
-        . "$AUDIOFOLDERSPATH/$FOLDER/folder.conf"
-
-        # load playlist
+        # clear, load playlist -v=NAME of folder -d=FOLDER, then play (with resume)
+        dbg "   playlistaddplay VALUE: $VALUE FOLDER: $FOLDER"
         mpc clear
         mpc load "${VALUE//\//SLASH}"
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "mpc load "${VALUE//\//SLASH} >> ${PATHDATA}/../logs/debug.log; fi
-
-        # Change some settings according to current folder IF the folder.conf exists
-        #. ${PATHDATA}/inc.settingsFolderSpecific.sh
-
-        # check if we switch to single file playout
-        ${PATHDATA}/single_play.sh -c=single_check -d="${FOLDER}"
-
-        # check if we shuffle the playlist
-        ${PATHDATA}/shuffle_play.sh -c=shuffle_check -d="${FOLDER}"
-
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # volume handling alternative with amixer not mpd (2020-06-12 related to ticket #973)
-            # amixer sset \'$AUDIOIFACENAME\' `<$VOLFILE`%
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-
-        # Now load and play
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "mpc load "${VALUE//\//SLASH}" && ${PATHDATA}/resume_play.sh -c=resume -d="${FOLDER}"" >> ${PATHDATA}/../logs/debug.log; fi
-        ${PATHDATA}/resume_play.sh -c=resume -d="${FOLDER}"
-
-        # write latest folder played to settings file
-        sudo echo ${FOLDER} > ${PATHDATA}/../settings/Latest_Folder_Played
-        sudo chown pi:www-data ${PATHDATA}/../settings/Latest_Folder_Played
-        sudo chmod 777 ${PATHDATA}/../settings/Latest_Folder_Played
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "  echo ${FOLDER} > ${PATHDATA}/../settings/Latest_Folder_Played" >> ${PATHDATA}/../logs/debug.log; fi
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "  VAR Latest_Folder_Played: ${FOLDER}" >> ${PATHDATA}/../logs/debug.log; fi
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "  # end playout_controls.sh playlistaddplay" >> ${PATHDATA}/../logs/debug.log; fi
-
-        # OLD VERSION (pre 20190302 - delete once the new version really seems to work):
-        # call shuffle_check HERE to enable/disable folder-based shuffling
-        # (mpc shuffle is different to random, because when you shuffle before playing,
-        # you start your playlist with a different track EVERYTIME. With random you EVER
-        # has the first song and random from track 2.
-        #mpc load "${VALUE//\//SLASH}" && ${PATHDATA}/shuffle_play.sh -c=shuffle_check && ${PATHDATA}/single_play.sh -c=single_check && ${PATHDATA}/resume_play.sh -c=resume
-        #mpc load "${VALUE//\//SLASH}" && ${PATHDATA}/single_play.sh -c=single_check  && ${PATHDATA}/resume_play.sh -c=resume
-
+        "${PATHDATA}/single_play.sh" -c=single_check -d="${FOLDER}"
+        "${PATHDATA}/shuffle_play.sh" -c=shuffle_check -d="${FOLDER}"
+        unmute
+        "${PATHDATA}/resume_play.sh" -c=resume -d="${FOLDER}"
+        # remember the folder
+        echo "${FOLDER}" > "${PATHDATA}/../settings/Latest_Folder_Played"
+        sudo chown pi:www-data "${PATHDATA}/../settings/Latest_Folder_Played"
+        sudo chmod 777 "${PATHDATA}/../settings/Latest_Folder_Played"
         ;;
     playlistadd)
-        # add to playlist, no autoplay
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} value:${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
-        # save playlist playing
+        # load playlist, no autoplay
         mpc load "${VALUE}"
         ;;
     playlistappend)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} value:${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
         mpc add file://"${VALUE}"
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
+        unmute
         mpc play
         ;;
-     playlistreset)
-        if [ -e $PATHDATA/../shared/audiofolders/$FOLDERPATH/lastplayed.dat ]
-        then
-           echo "" > $PATHDATA/../shared/audiofolders/$FOLDERPATH/lastplayed.dat
-        fi
-        mpc play 1
-        ;;
     playsinglefile)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} value:${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
         mpc clear
         mpc add file://"${VALUE}"
         mpc repeat off
         mpc single on
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
+        unmute
         mpc play
         ;;
     setidletime)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND} value:${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
-        # write new value to file
-        echo "$VALUE" > ${PATHDATA}/../settings/Idle_Time_Before_Shutdown
-        # create global config file because individual setting got changed
-        . ${PATHDATA}/inc.writeGlobalConfig.sh
-        # restart service to apply the new value
+        echo "$VALUE" > "${PATHDATA}/../settings/Idle_Time_Before_Shutdown"
+        . "${PATHDATA}/inc.writeGlobalConfig.sh"
         sudo systemctl restart phoniebox-idle-watchdog.service &
         ;;
     getidletime)
         echo $IDLETIMESHUTDOWN
         ;;
     enablewifi)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
         rfkill unblock wifi
-        sudo systemctl start "$autohotspot_service" > /dev/null 2>&1
         ;;
     disablewifi)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # see https://forum-raspberrypi.de/forum/thread/25696-bluetooth-und-wlan-deaktivieren/#pid226072 seems to disable wifi,
-        # as good as it gets
         rfkill block wifi
         ;;
     togglewifi)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        # function to allow toggle the wifi state
-        # Build special for franzformator
-        rfkill list wifi | grep -i "Soft blocked: no" > /dev/null 2>&1
-        WIFI_SOFTBLOCK_RESULT=$?
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   WIFI_SOFTBLOCK_RESULT='${WIFI_SOFTBLOCK_RESULT}'" >> ${PATHDATA}/../logs/debug.log; fi
-        if [ $WIFI_SOFTBLOCK_RESULT -eq 0 ]
-        then
-            if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   Wifi will now be deactivated" >> ${PATHDATA}/../logs/debug.log; fi
+        if rfkill list wifi | grep -qi "Soft blocked: no"; then
             echo "Wifi will now be deactivated"
             rfkill block wifi
         else
-            if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   Wifi will now be activated" >> ${PATHDATA}/../logs/debug.log; fi
             echo "Wifi will now be activated"
             rfkill unblock wifi
-            sudo systemctl start "$autohotspot_service" > /dev/null 2>&1
         fi
         ;;
     randomcard)
-        #activate a random card
-        NUM_CARDS=$(find $AUDIO_FOLDERS_PATH/../shortcuts/ -maxdepth 1 -name '[0-9]*' | wc -l)
-        dbg "NUM_CARDS: $NUM_CARDS"
-        if (($NUM_CARDS>0))
-        then
-            RANDOMCARDID=$(ls -d $AUDIO_FOLDERS_PATH/../shortcuts/[0-9]* | shuf -n 1 | xargs basename)
+        # play a random card from the shortcuts
+        NUM_CARDS=$(find "$AUDIOFOLDERSPATH/../shortcuts/" -maxdepth 1 -name '[0-9]*' | wc -l)
+        if (($NUM_CARDS>0)); then
+            RANDOMCARDID=$(ls -d "$AUDIOFOLDERSPATH"/../shortcuts/[0-9]* | shuf -n 1 | xargs basename)
             dbg "playing random card $RANDOMCARDID"
-            ${PATHDATA}/rfid_trigger_play.sh --cardid=$RANDOMCARDID
+            "${PATHDATA}/rfid_trigger_play.sh" --cardid=$RANDOMCARDID
         fi
         ;;
     randomfolder)
-        #play a random folder
-        NUM_FOLDERS=$(find $AUDIO_FOLDERS_PATH -mindepth 1 -maxdepth 1 -type d -printf '1' | wc -c)
-        dbg "NUM_FOLDERS: $NUM_FOLDERS"
-        if (($NUM_FOLDERS>0))
-        then
-            RANDOMFOLDER=$(ls -d $AUDIO_FOLDERS_PATH/*/ | shuf -n 1 | xargs -d '\n' basename)
+        NUM_FOLDERS=$(find "$AUDIOFOLDERSPATH" -mindepth 1 -maxdepth 1 -type d -printf '1' | wc -c)
+        if (($NUM_FOLDERS>0)); then
+            RANDOMFOLDER=$(ls -d "$AUDIOFOLDERSPATH"/*/ | shuf -n 1 | xargs -d '\n' basename)
             dbg "playing random folder \"$RANDOMFOLDER\""
-            ${PATHDATA}/rfid_trigger_play.sh --dir="$RANDOMFOLDER"
+            "${PATHDATA}/rfid_trigger_play.sh" --dir="$RANDOMFOLDER"
         fi
         ;;
     randomtrack)
-        #jump to a random track from the current playlist (without activating shuffle, i.e. maintaining track order)
-        NUM_TRACKS=$(echo -e "status\nclose" | nc -w 1 localhost 6600 | grep -o -P '(?<=playlistlength: ).*')
-        dbg "NUM_TRACKS: $NUM_TRACKS"
-        if(($NUM_TRACKS > 0))
-        then
-            RANDOMTRACK=$(((RANDOM%${NUM_TRACKS})+1))
-            dbg "playing random track $RANDOMTRACK"
-            mpc play ${RANDOMTRACK}
+        # jump to a random track of the playlist (no shuffle)
+        NUM_TRACKS=$(mpd_get playlistlength)
+        if (($NUM_TRACKS > 0)); then
+            mpc play $(((RANDOM % NUM_TRACKS) + 1))
         fi
-        ;;
-    recordstart)
-        #mkdir $AUDIOFOLDERSPATH/Recordings
-        #kill the potential current playback
-        sudo pkill aplay
-        #start recorder if not already started
-        if ! pgrep -x "arecord" > /dev/null
-        then
-            echo "start recorder"
-            arecord -D plughw:1 --duration=${VALUE} -f cd -vv $AUDIOFOLDERSPATH/Recordings/$(date +"%Y-%m-%d_%H-%M-%S").wav &
-        else
-            echo "device is already recording"
-        fi
-        ;;
-    recordstop)
-        #kill arecord instances
-        sudo pkill arecord
-        ;;
-        recordplaylatest)
-        #kill arecord and aplay instances
-        sudo pkill arecord
-        sudo pkill aplay
-        # Unmute if muted
-        if [ -f $VOLFILE ]; then
-            # $VOLFILE DOES exist == audio off
-            # read volume level from $VOLFILE and set as percent
-            echo -e setvol `<$VOLFILE`\\nclose | nc -w 1 localhost 6600
-            # delete $VOLFILE
-            rm -f $VOLFILE
-        fi
-        aplay `ls $AUDIOFOLDERSPATH/Recordings/*.wav -1t|head -n1`
-        ;;
-    readwifiipoverspeaker)
-        # will read out the IP address over the Pi's speaker.
-        # Why? Imagine to go to a new wifi, hook up and not know where to point your browser
-        cd /home/pi/RPi-Jukebox-RFID/misc/
-        # delete older mp3 (in case process was interrupted)
-        sudo rm WifiIp.mp3
-        /usr/bin/php /home/pi/RPi-Jukebox-RFID/scripts/helperscripts/cli_ReadWifiIp.php
-        ;;
-    bluetoothtoggle)
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "   ${COMMAND}" >> ${PATHDATA}/../logs/debug.log; fi
-        $PATHDATA/../components/bluetooth-sink-switch/bt-sink-switch.py $VALUE
-        ;;
-    switchaudioiface)
-        # will switch between primary/secondary audio iFace (e.g. speaker/headphones), if exist
-        dbg "   ${COMMAND}"
-        if [ "${VOLUMEMANAGER}" == "amixer" ]; then
-            NEXTAUDIOIFACE=$(((${AUDIOIFACEACTIVE}+1) % 2))
-            if [ -f ${IFACEFILE}_${NEXTAUDIOIFACE} ]; then
-                NEXTAUDIOIFACENAME=`<${IFACEFILE}_${NEXTAUDIOIFACE}`
-                if [ -f ${VOLFILE}_${NEXTAUDIOIFACE} ]; then
-                    NEXTAUDIOIFACEVOL=`<${VOLFILE}_${NEXTAUDIOIFACE}`
-                else
-                    NEXTAUDIOIFACEVOL=${AUDIOVOLMAXLIMIT}
-                fi
-                # store current volume
-                amixer sget \'${AUDIOIFACENAME}\' | grep -Po -m 1 '(?<=\[)[^]]*(?=%])' > ${VOLFILE}_${AUDIOIFACEACTIVE}
-                # unmute next audio iFace
-                amixer sset \'${NEXTAUDIOIFACENAME}\' ${NEXTAUDIOIFACEVOL}%
-                # mute current audio iFace
-                amixer sset \'${AUDIOIFACENAME}\' 0%
-                # store new active audio iFace
-                cp ${IFACEFILE}_${NEXTAUDIOIFACE} ${IFACEFILE}
-                echo "${NEXTAUDIOIFACE}" > ${PATHDATA}/../settings/Audio_iFace_Active
-                # create global config file because individual setting got changed (time consuming)
-                . ${PATHDATA}/inc.writeGlobalConfig.sh
-            else
-                dbg "Cannot switch audio iFace. ${IFACEFILE}_${NEXTAUDIOIFACE} does not exist."
-            fi
-        else
-            dbg "Command requires \"amixer\" as volume manager."
-        fi
-        ;;
-    sharedsyncfull)
-        $PATHDATA/../components/synchronisation/sync-shared/sync-shared.sh -c=full
-        ;;
-    sharedsyncchangeonrfidscan)
-        $PATHDATA/../components/synchronisation/sync-shared/sync-shared.sh -c=changeOnRfidScan -v="$VALUE"
         ;;
     *)
         echo Unknown COMMAND $COMMAND VALUE $VALUE
-        if [ "${DEBUG_playout_controls_sh}" == "TRUE" ]; then echo "Unknown COMMAND ${COMMAND} VALUE ${VALUE}" >> ${PATHDATA}/../logs/debug.log; fi
+        dbg "Unknown COMMAND ${COMMAND} VALUE ${VALUE}"
         ;;
 esac

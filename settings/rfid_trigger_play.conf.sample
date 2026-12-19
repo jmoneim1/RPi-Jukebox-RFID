@@ -1,36 +1,16 @@
-# VARIABLES TO CHANGE
 # This file is read by scripts/rfid_trigger_play.sh
-# It contains the RFID chip IDs which are used to control the Phoniebox.
-# Adjust these variables to match your system and configuration.
-
-# If you use cards to change audio level, stop playing or shutdown the RPi,
-# replace the following strings with the ID of the card. For example:
-# Using the card ID 1234567890 to set the audio to mute, change this line:
-# CMDMUTE="%CMDMUTE%"
-# to the following:
-# CMDMUTE="1234567890"
+# It contains the RFID card IDs which control the Phoniebox.
+# To use a card as control, put its ID between the quotes. Example:
+# CMDMUTE="%CMDMUTE%"  becomes  CMDMUTE="1234567890"
 # Leave everything untouched where you do not use a card.
-#
-# Adding new commands to this sample file:
-# Structure the file by sections and commands
-# A section starts with ##
-# Example: ## Audio player
-# A command's description is *above* the command and starts with ###
-# Example:
-# ### Stop player
-# CMDSTOP="%CMDSTOP%"
-# This structuring was introduced to have a human readable display in the Web UI
-# All lines starting with # are comments and ignored in the Web UI
+# Lines starting with ## are sections, lines starting with ### are descriptions
+# (the web app shows them). Other lines starting with # are comments.
 
 ## Audio player
-# The following commands control audio playout
-# next and prev play the previous or next track in the playlist (== folder & spotify)
 ### Volume up by one step
 CMDVOLUP="%CMDVOLUP%"
 ### Volume down by one step
 CMDVOLDOWN="%CMDVOLDOWN%"
-### Switch between primary/secondary audio iFace
-CMDSWITCHAUDIOIFACE="%CMDSWITCHAUDIOIFACE%"
 ### Stop player
 CMDSTOP="%CMDSTOP%"
 ### Mute player
@@ -55,8 +35,6 @@ CMDSEEKBACK="%CMDSEEKBACK%"
 CMDPAUSE="%CMDPAUSE%"
 ### Resume audio playout
 CMDPLAY="%CMDPLAY%"
-### Toggle between speakers and bluetooth headphones
-CMDBLUETOOTHTOGGLE="%CMDBLUETOOTHTOGGLE%"
 
 ## System
 ### Shutdown
@@ -138,7 +116,7 @@ SHUTDOWNAFTER180="%SHUTDOWNAFTER180%"
 ### Shutdown after 240 min.
 SHUTDOWNAFTER240="%SHUTDOWNAFTER240%"
 
-## Shutdown Timer Volume Reduction : reduce volume until shutdown in x minutes
+## Shutdown Timer Volume Reduction: reduce volume until shutdown in x minutes
 ### Reduce volume and Shutdown after 10 min.
 SHUTDOWNVOLUMEREDUCTION10="%SHUTDOWNVOLUMEREDUCTION10%"
 ### Reduce volume and Shutdown after 15 min.
@@ -154,30 +132,10 @@ SHUTDOWNVOLUMEREDUCTION180="%SHUTDOWNVOLUMEREDUCTION180%"
 ### Reduce volume and Shutdown after 240 min.
 SHUTDOWNVOLUMEREDUCTION240="%SHUTDOWNVOLUMEREDUCTION240%"
 
-## Wifi: switch on/off and other
+## Wifi: switch on/off
 ### Enable Wifi
 ENABLEWIFI="%ENABLEWIFI%"
 ### Disable Wifi
 DISABLEWIFI="%DISABLEWIFI%"
 ### Toggle Wifi on/off
 TOGGLEWIFI="%TOGGLEWIFI%"
-### Read out the Wifi IP over the Phoniebox speakers
-CMDREADWIFIIP="%CMDREADWIFIIP%"
-
-## Recording audio commands
-### Start recording for 10 sec. duration
-RECORDSTART10="%RECORDSTART10%"
-### Start recording for 60 sec. duration
-RECORDSTART60="%RECORDSTART60%"
-### Start recording for 600 sec. duration
-RECORDSTART600="%RECORDSTART600%"
-### Stop recording
-RECORDSTOP="%RECORDSTOP%"
-### Replay latest recording
-RECORDPLAYBACKLATEST="%RECORDPLAYBACKLATEST%"
-
-## Synchronisation
-### Synchronise all shared files
-SYNCSHAREDFULL="%SYNCSHAREDFULL%"
-### Toggle activation of 'sync on RFID scan'
-SYNCSHAREDONRFIDSCANTOGGLE="%SYNCSHAREDONRFIDSCANTOGGLE%"
