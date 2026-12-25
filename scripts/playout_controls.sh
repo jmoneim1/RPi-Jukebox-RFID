@@ -179,14 +179,14 @@ case $COMMAND in
         # lower the volume in 10 steps, then shut down after VALUE minutes
         for i in `sudo atq -q r | awk '{print $1}'`; do sudo atrm $i; done
         for i in `sudo atq -q q | awk '{print $1}'`; do sudo atrm $i; done
-        VOLPERCENT="$(get_volume)"
-        VOLSTEP=$((VOLPERCENT / 10))
-        TIMESTEP=$((${VALUE:-0} / 10))
-        for i in $(seq 1 10); do
-            VOLPERCENT=$((VOLPERCENT - VOLSTEP))
-            echo "${PATHDATA}/playout_controls.sh -c=setvolume -v=${VOLPERCENT}" | at -q r now + $((i * TIMESTEP - 1)) minute
-        done
         if [ "${VALUE:-0}" -gt 0 ]; then
+            VOLPERCENT="$(get_volume)"
+            VOLSTEP=$((VOLPERCENT / 10))
+            TIMESTEP=$((VALUE / 10))
+            for i in $(seq 1 10); do
+                VOLPERCENT=$((VOLPERCENT - VOLSTEP))
+                echo "${PATHDATA}/playout_controls.sh -c=setvolume -v=${VOLPERCENT}" | at -q r now + $((i * TIMESTEP - 1)) minute
+            done
             echo "${PATHDATA}/playout_controls.sh -c=shutdownsilent" | at -q q now + ${VALUE} minute
         fi
         ;;

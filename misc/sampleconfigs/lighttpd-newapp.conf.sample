@@ -1,0 +1,7 @@
+# New web app on port 8080 (old app stays on port 80).
+# Install:  sudo cp lighttpd-newapp.conf.sample /etc/lighttpd/conf-enabled/99-phoniebox-new.conf
+#           sudo systemctl restart lighttpd
+$SERVER["socket"] == ":8080" {
+    server.document-root = "/home/pi/RPi-Jukebox-RFID/web"
+    index-file.names     = ( "index.html" )
+}
