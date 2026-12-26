@@ -385,6 +385,10 @@ async function viewSettings() {
   const volOpts = (min, max) => { const o = []; for (let v = min; v <= max; v += 5) o.push([v, v === 0 ? 'Off' : v + '%']); return o; };
   const tm = k => s.timers[k] ? `Active: ${s.timers[k]} min left` : '';
   const timerOpts = TIMES.map(m => [m, timeLabel(m)]);
+  // a running timer shows its time left, so that "Off" can be picked to cancel it
+  const timerRow = (k, label, opts) => s.timers[k]
+    ? selRow(k, label, [['', s.timers[k] + ' min left'], ...opts], '', tm(k))
+    : selRow(k, label, opts, 0);
   view.innerHTML = `<h1>Settings</h1>
   <h3 style="margin-top:0">Volume</h3><div class="card">
     ${selRow('maxvolume', 'Maximum volume', volOpts(5, 100), s.maxvolume)}
@@ -393,13 +397,13 @@ async function viewSettings() {
     ${selRow('volstep', 'Step for volume buttons', Array.from({ length: 15 }, (_, i) => [i + 1, i + 1 + '%']), s.volstep)}
   </div>
   <h3>Timers</h3><div class="card">
-    ${selRow('stopafter', 'Stop playing after', timerOpts, 0, tm('stopafter'))}
-    ${selRow('shutdownafter', 'Shut down after', timerOpts, 0, tm('shutdownafter'))}
-    ${selRow('fadeshutdown', 'Fade out, then shut down', timerOpts.slice(3), 0, tm('fadeshutdown'))}
+    ${timerRow('stopafter', 'Stop playing after', timerOpts)}
+    ${timerRow('shutdownafter', 'Shut down after', timerOpts)}
+    ${timerRow('fadeshutdown', 'Fade and shut down', timerOpts.filter(o => o[0] !== 2 && o[0] !== 5))}
     ${selRow('idletime', 'Shut down when idle', [0, 10, 15, 20, 30, 45, 60].map(m => [m, timeLabel(m)]), s.idletime, s.timers.idle ? `Shutdown in ${s.timers.idle} min` : '')}
   </div>
   <h3>Cards</h3><div class="card">
-    ${selRow('swipeplace', 'How cards work', [['SWIPENOTPLACE', 'Swipe to start'], ['PLACENOTSWIPE', 'Place to play, remove to stop']], s.swipeplace)}
+    ${selRow('swipeplace', 'How cards work', [['SWIPENOTPLACE', 'Swipe'], ['PLACENOTSWIPE', 'Place']], s.swipeplace, 'Place: removing stops')}
     ${selRow('secondswipe', 'Same card again', [['RESTART', 'Restart playlist'], ['PAUSE', 'Pause or play'], ['PLAY', 'Resume playing'], ['SKIPNEXT', 'Next track'], ['NOAUDIOPLAY', 'Do nothing']], s.secondswipe)}
     ${selRow('secondswipepause', 'Ignore same card for', Array.from({ length: 11 }, (_, i) => [i, i ? i + ' s' : 'Off']), s.secondswipepause)}
     ${swRow('secondswipecontrols', 'Control cards work at once', s.secondswipecontrols === 'ON', 'Volume, next, ... ignore the delay')}
@@ -411,7 +415,7 @@ async function viewSettings() {
     <button class="btn alt" data-act="scan">Update</button></div></div>
   <h3>System</h3><div class="card">
     ${y ? `<div class="row"><span class="txt">Temperature</span><span class="dim">${esc(y.temp)}</span></div>
-    <div class="row"><span class="txt">Power / throttling</span><span class="dim">${esc(y.throttle || '-')}</span></div>
+    <div class="row"><span class="txt">Power<br><span class="dim">${esc(y.throttle || '-')}</span></span></div>
     <div class="row"><span class="txt">Storage free</span><span class="dim">${gb(y.diskFree)} of ${gb(y.diskTotal)}</span></div>
     <div class="row"><span class="txt">Version</span><span class="dim">${esc(y.version)}</span></div>` : '<div class="row dim">Not available</div>'}
   </div>

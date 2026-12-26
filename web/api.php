@@ -22,7 +22,8 @@ function out($data, $code = 200) {
     http_response_code($code);
     header('Content-Type: application/json');
     header('Cache-Control: no-store');
-    echo json_encode($data);
+    // file names that are not UTF-8 must not empty the whole answer
+    echo json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
 function fail($msg, $code = 400) { out(['error' => $msg], $code); }
@@ -244,6 +245,9 @@ function throttle_text() {
 $a = $_GET['a'] ?? '';
 $post = $_SERVER['REQUEST_METHOD'] === 'POST';
 if ($post && empty($_SERVER['HTTP_X_PHONIEBOX'])) fail('Forbidden', 403);
+// everything except the reads changes something: POST only
+$reads = ['state', 'queue', 'cover', 'library', 'cards', 'settings', 'system', 'wifi', 'bluetooth'];
+if (!$post && !in_array($a, $reads, true)) fail('POST only', 405);
 $b = $post ? body() : [];
 
 switch ($a) {
@@ -453,7 +457,6 @@ case 'folder_create':
     out(['path' => rel_path($new)]);
 
 case 'upload':
-    if (!$post) fail('POST only', 405);
     if (empty($_FILES['files'])) fail('No files received. Check the upload size limits in php.ini.');
     $root = realpath(audio_root());
     $target = ($_POST['folder'] ?? '') === '' ? $root : safe_path($_POST['folder']);
