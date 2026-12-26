@@ -65,12 +65,16 @@ DROP=(
   htdocs/lang/lang-de-DE.php
   htdocs/lang/lang-fr-FR.php
   htdocs/lang/lang-nl-NL.php
+
+  # replaced by web/ and install.sh
+  htdocs
+  scripts/installscripts
 )
 
 # scripts/helperscripts: keep only inc.*.sh (used by WiFi page and install)
 for f in scripts/helperscripts/*; do
   case "$(basename "$f")" in
-    inc.helper.sh|inc.networkHelper.sh|inc.systemHelper.sh) ;;
+    inc.*.sh) ;;
     *) DROP+=("$f") ;;
   esac
 done

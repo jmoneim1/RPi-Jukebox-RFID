@@ -55,7 +55,7 @@ then
     # the $FOLDER would not need to be passed on, because it is already set in this script
     # see inc.writeFolderConfig.sh for details
     if [ "${DEBUG_resume_play_sh}" == "TRUE" ]; then echo "  - calling inc.writeFolderConfig.sh -c=createDefaultFolderConf -d=\$FOLDER" >> $PATHDATA/../logs/debug.log; fi
-    . $PATHDATA/inc.writeFolderConfig.sh -c=createDefaultFolderConf -d="$FOLDER"
+    (. $PATHDATA/inc.writeFolderConfig.sh -c=createDefaultFolderConf -d="$FOLDER")   # subshell: keeps our COMMAND
     if [ "${DEBUG_resume_play_sh}" == "TRUE" ]; then echo "  - back from inc.writeFolderConfig.sh" >> $PATHDATA/../logs/debug.log; fi
 fi
 

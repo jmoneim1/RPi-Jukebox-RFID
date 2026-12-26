@@ -2,7 +2,7 @@
 /*
 * Phoniebox web API. One entry point: api.php?a=ACTION
 * GET reads, POST (JSON) changes. Answers JSON.
-* Commands run without a shell (arguments are passed as an array).
+* Commands run without a shell. Root only through scripts/web-helper.sh.
 * PHP 7.4 compatible.
 */
 
@@ -11,7 +11,6 @@ define('SCRIPTS', ROOT . '/scripts');
 define('SETTINGS', ROOT . '/settings');
 define('SHARED', ROOT . '/shared');
 define('VOLFILE', SETTINGS . '/Audio_Volume_Level');
-define('WIFI_HELPER', SCRIPTS . '/helperscripts/inc.wifiManage.sh');
 
 error_reporting(E_ALL);
 ini_set('display_errors', '0');
@@ -41,21 +40,27 @@ function int_in($v, $min, $max, $name = 'value') {
     return (int)$v;
 }
 
-// run a command without a shell. Returns [exit code, output]
-function run(array $argv) {
+// run a command without a shell. Returns [exit code, output, errors]
+function run(array $argv, $input = '') {
     $p = proc_open($argv, [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
-    if (!is_resource($p)) return [1, ''];
-    fclose($pipes[0]);
+    if (!is_resource($p)) return [127, '', ''];
+    fwrite($pipes[0], $input); fclose($pipes[0]);
     $o = stream_get_contents($pipes[1]); fclose($pipes[1]);
-    stream_get_contents($pipes[2]); fclose($pipes[2]);
-    return [proc_close($p), trim($o)];
+    $e = stream_get_contents($pipes[2]); fclose($pipes[2]);
+    return [proc_close($p), trim($o), trim($e)];
 }
-function sudo(array $argv) { return run(array_merge(['sudo', '-n'], $argv)); }
-function script($name, array $args = []) { return sudo(array_merge([SCRIPTS . '/' . $name], $args)); }
-// start a command in the background and do not wait
-function bg(array $argv) {
-    $c = 'sudo -n ' . implode(' ', array_map('escapeshellarg', $argv)) . ' > /dev/null 2>&1 &';
-    exec($c);
+// everything that needs root goes through web-helper.sh
+function helper(array $args, $input = '') {
+    return run(array_merge(['sudo', '-n', SCRIPTS . '/web-helper.sh'], $args), $input);
+}
+// same, but stop with an error if it did not work.
+// $strict: any exit code but 0 is an error. The player scripts have no reliable exit codes.
+function act(array $args, $strict = false, $input = '') {
+    list($code, $o, $e) = helper($args, $input);
+    if ($code === 64 || $code === 65) fail($o ?: 'Command failed', 500);
+    if (strpos($e, 'sudo:') === 0 || $code === 126 || $code === 127) fail('Not permitted. Check the sudo setup.', 500);
+    if ($strict && $code !== 0) fail('Command failed', 500);
+    return $o;
 }
 
 // read KEY="value" lines
@@ -68,10 +73,10 @@ function conf_read($file) {
     return $r;
 }
 function global_conf() {
-    if (!file_exists(SETTINGS . '/global.conf')) script('inc.writeGlobalConfig.sh');
+    if (!file_exists(SETTINGS . '/global.conf')) helper(['globalconf']);
     return conf_read(SETTINGS . '/global.conf');
 }
-function rebuild_global() { script('inc.writeGlobalConfig.sh'); }
+function rebuild_global() { act(['globalconf']); }
 function setting_file($name, $value) {
     if (@file_put_contents(SETTINGS . '/' . $name, $value . "\n") === false) fail('Cannot write setting', 500);
 }
@@ -217,7 +222,7 @@ function check_card_id($id) {
 /* ---------- timers (at queues) ---------- */
 
 function queue_minutes($q) {
-    list(, $o) = sudo(['atq', '-q', $q]);
+    list(, $o) = helper(['atq', $q]);
     if ($o === '') return 0;
     $t = preg_split('/\s+/', trim(strtok($o, "\n")));
     // id, weekday, month, day, time, year, queue, user
@@ -229,7 +234,7 @@ function queue_minutes($q) {
 /* ---------- system info ---------- */
 
 function throttle_text() {
-    list(, $o) = sudo(['vcgencmd', 'get_throttled']);
+    list(, $o) = helper(['throttled']);
     if (!preg_match('/0x([0-9a-fA-F]+)/', $o, $m)) return '';
     $v = hexdec($m[1]);
     if ($v === 0) return 'OK';
@@ -348,8 +353,8 @@ case 'settings':
     ]);
 
 case 'system':
-    list(, $t) = sudo(['vcgencmd', 'measure_temp']);
-    list(, $ssid) = sudo(['iwgetid', '-r']);
+    list(, $t) = helper(['temp']);
+    list(, $ssid) = helper(['ssid']);
     out([
         'temp' => preg_replace('/^temp=/', '', $t),
         'throttle' => throttle_text(),
@@ -360,8 +365,8 @@ case 'system':
     ]);
 
 case 'wifi':
-    list(, $act) = sudo(['iwgetid', '-r']);
-    list(, $o) = sudo(['bash', '-c', 'source "$0"; list_wireless_networks', WIFI_HELPER]);
+    list(, $act) = helper(['ssid']);
+    $o = act(['wifilist'], true);
     $nets = [];
     foreach (explode("\n", $o) as $l) {
         if ($l === '') continue;
@@ -371,12 +376,12 @@ case 'wifi':
     out(['active' => $act, 'networks' => $nets]);
 
 case 'bluetooth':
-    list(, $st) = sudo(['/usr/local/bin/bt-pairing.sh', 'status']);
-    list(, $o) = sudo(['bluetoothctl', 'paired-devices']);
+    $st = act(['btstatus'], true);
+    $o = act(['btlist'], true);
     $dev = [];
     foreach (explode("\n", $o) as $l) {
         if (!preg_match('/^Device ([0-9A-F:]{17}) (.*)$/i', $l, $m)) continue;
-        list(, $info) = sudo(['bluetoothctl', 'info', $m[1]]);
+        list(, $info) = helper(['btinfo', $m[1]]);
         $dev[] = ['mac' => $m[1], 'name' => $m[2], 'connected' => (bool)preg_match('/Connected: yes/', $info)];
     }
     out(['pairing' => $st === 'on', 'devices' => $dev]);
@@ -386,17 +391,17 @@ case 'bluetooth':
 case 'player':
     $cmd = $b['cmd'] ?? '';
     $map = [
-        'toggle' => ['-c=playerpause'], 'play' => ['-c=playerplay'], 'next' => ['-c=playernext'],
-        'prev' => ['-c=playerprev'], 'stop' => ['-c=playerstop'], 'mute' => ['-c=mute'],
-        'repeat_off' => ['-c=playerrepeat', '-v=off'], 'repeat_playlist' => ['-c=playerrepeat', '-v=playlist'],
-        'repeat_single' => ['-c=playerrepeat', '-v=single'],
+        'toggle' => ['playerpause'], 'play' => ['playerplay'], 'next' => ['playernext'],
+        'prev' => ['playerprev'], 'stop' => ['playerstop'], 'mute' => ['mute'],
+        'repeat_off' => ['playerrepeat', 'off'], 'repeat_playlist' => ['playerrepeat', 'playlist'],
+        'repeat_single' => ['playerrepeat', 'single'],
     ];
     if ($cmd === 'seek') {
         $v = (string)($b['value'] ?? '');
         if (!preg_match('/^[+-]?\d{1,6}$/', $v)) fail('Bad value');
-        script('playout_controls.sh', ['-c=playerseek', '-v=' . $v]);
+        act(['player', 'playerseek', $v]);
     } elseif (isset($map[$cmd])) {
-        script('playout_controls.sh', $map[$cmd]);
+        act(array_merge(['player'], $map[$cmd]));
     } else {
         fail('Unknown command');
     }
@@ -406,44 +411,34 @@ case 'volume':
     $g = global_conf();
     $v = int_in($b['value'] ?? null, 0, 100, 'volume');
     $v = min($v, (int)($g['AUDIOVOLMAXLIMIT'] ?? 100));
-    if (file_exists(VOLFILE) && !@unlink(VOLFILE)) sudo(['rm', '-f', VOLFILE]);
-    mpd(['setvol ' . $v]);
+    if (file_exists(VOLFILE) && !@unlink(VOLFILE)) act(['clearmute'], true);
+    if (mpd(['setvol ' . $v]) === null) fail('Player not reachable', 503);
     out(['volume' => $v]);
 
 case 'play_track':
     $pos = int_in($b['pos'] ?? null, 0, 100000, 'position');
-    mpd(['play ' . $pos]);
+    if (mpd(['play ' . $pos]) === null) fail('Player not reachable', 503);
     out(['ok' => true]);
 
 case 'play_folder':
     $f = folder_arg($b['folder'] ?? '');
-    $args = ['-d=' . $f];
-    if (!empty($b['recursive'])) $args[] = '-v=recursive';
-    script('rfid_trigger_play.sh', $args);
+    act(array_merge(['play', $f], !empty($b['recursive']) ? ['recursive'] : []));
     out(['ok' => true]);
 
 case 'play_last':
     $f = trim((string)@file_get_contents(SETTINGS . '/Latest_Folder_Played'));
     $pl = trim((string)@file_get_contents(SETTINGS . '/Latest_Playlist_Played'));
     if ($f === '' || safe_path($f) === false) fail('Nothing played yet');
-    $args = ['-d=' . $f];
-    if (substr($pl, -8) === '-%RCRSV%') $args[] = '-v=recursive';
-    script('rfid_trigger_play.sh', $args);
+    act(array_merge(['play', $f], substr($pl, -8) === '-%RCRSV%' ? ['recursive'] : []));
     out(['ok' => true]);
 
 /* ===== library ===== */
 
 case 'folder_opt':
     $f = folder_arg($b['folder'] ?? '');
-    $on = !empty($b['on']);
-    $map = [
-        'resume' => ['resume_play.sh', 'enableresume', 'disableresume'],
-        'shuffle' => ['shuffle_play.sh', 'enableshuffle', 'disableshuffle'],
-        'single' => ['single_play.sh', 'singleenable', 'singledisable'],
-    ];
     $k = $b['key'] ?? '';
-    if (!isset($map[$k])) fail('Unknown option');
-    script($map[$k][0], ['-c=' . $map[$k][$on ? 1 : 2], '-d=' . $f]);
+    if (!in_array($k, ['resume', 'shuffle', 'single'], true)) fail('Unknown option');
+    act(['folderopt', $k, !empty($b['on']) ? 'on' : 'off', $f]);
     out(['ok' => true]);
 
 case 'folder_create':
@@ -479,11 +474,11 @@ case 'upload':
         if (move_uploaded_file($F['tmp_name'][$i], $target . '/' . $name)) { @chmod($target . '/' . $name, 0666); $ok++; }
         else $skipped[] = $name;
     }
-    if ($ok > 0) bg([SCRIPTS . '/playout_controls.sh', '-c=scan']);
+    if ($ok > 0) act(['scan'], true);
     out(['uploaded' => $ok, 'skipped' => $skipped, 'folder' => rel_path($target)]);
 
 case 'scan':
-    bg([SCRIPTS . '/playout_controls.sh', '-c=scan']);
+    act(['scan'], true);
     out(['ok' => true]);
 
 /* ===== cards ===== */
@@ -500,7 +495,7 @@ case 'card_set':
 case 'card_delete':
     $id = check_card_id($b['id'] ?? '');
     $p = SHARED . '/shortcuts/' . $id;
-    if (is_file($p) && !@unlink($p)) sudo(['rm', '-f', $p]);
+    if (is_file($p) && !@unlink($p)) act(['carddelete', $id], true);
     out(['ok' => true]);
 
 case 'card_cmd':
@@ -524,7 +519,7 @@ case 'card_cmd':
     if (!$found) $lines[] = $key . '="' . $val . '"';
     if (@file_put_contents($f, implode("\n", $lines) . "\n") === false) fail('Cannot write config', 500);
     rebuild_global();
-    bg(['systemctl', 'restart', 'phoniebox-rfid-reader.service']);
+    act(['restartrfid'], true);
     out(['ok' => true]);
 
 /* ===== settings ===== */
@@ -536,33 +531,33 @@ case 'set':
     $max = (int)($g['AUDIOVOLMAXLIMIT'] ?? 100);
     $times = [0, 2, 5, 10, 15, 20, 30, 45, 60, 120, 180, 240];
     switch ($k) {
-    case 'maxvolume':     script('playout_controls.sh', ['-c=setmaxvolume', '-v=' . int_in($v, 5, 100)]); break;
-    case 'startupvolume': script('playout_controls.sh', ['-c=setstartupvolume', '-v=' . int_in($v, 0, $max)]); break;
-    case 'bootvolume':    script('playout_controls.sh', ['-c=setbootvolume', '-v=' . int_in($v, 0, $max)]); break;
-    case 'volstep':       script('playout_controls.sh', ['-c=setvolstep', '-v=' . int_in($v, 1, 15)]); break;
+    case 'maxvolume':     act(['player', 'setmaxvolume', int_in($v, 5, 100)]); break;
+    case 'startupvolume': act(['player', 'setstartupvolume', int_in($v, 0, $max)]); break;
+    case 'bootvolume':    act(['player', 'setbootvolume', int_in($v, 0, $max)]); break;
+    case 'volstep':       act(['player', 'setvolstep', int_in($v, 1, 15)]); break;
     case 'idletime':
         if (!in_array((int)$v, [0, 10, 15, 20, 30, 45, 60], true)) fail('Bad value');
-        script('playout_controls.sh', ['-c=setidletime', '-v=' . (int)$v]); break;
+        act(['player', 'setidletime', (int)$v]); break;
     case 'stopafter':
     case 'shutdownafter':
     case 'fadeshutdown':
         if (!in_array((int)$v, $times, true)) fail('Bad value');
         $c = ['stopafter' => 'playerstopafter', 'shutdownafter' => 'shutdownafter', 'fadeshutdown' => 'shutdownvolumereduction'][$k];
-        script('playout_controls.sh', ['-c=' . $c, '-v=' . (int)$v]); break;
+        act(['player', $c, (int)$v]); break;
     case 'secondswipe':
         if (!in_array($v, ['RESTART', 'PAUSE', 'PLAY', 'SKIPNEXT', 'NOAUDIOPLAY'], true)) fail('Bad value');
         setting_file('Second_Swipe', $v); rebuild_global(); break;
     case 'secondswipepause':
         setting_file('Second_Swipe_Pause', int_in($v, 0, 10)); rebuild_global();
-        bg(['systemctl', 'restart', 'phoniebox-rfid-reader.service']); break;
+        act(['restartrfid'], true); break;
     case 'secondswipecontrols':
         if (!in_array($v, ['ON', 'OFF'], true)) fail('Bad value');
         setting_file('Second_Swipe_Pause_Controls', $v); rebuild_global();
-        bg(['systemctl', 'restart', 'phoniebox-rfid-reader.service']); break;
+        act(['restartrfid'], true); break;
     case 'swipeplace':
         if (!in_array($v, ['SWIPENOTPLACE', 'PLACENOTSWIPE'], true)) fail('Bad value');
         setting_file('Swipe_or_Place', $v); rebuild_global();
-        bg(['systemctl', 'restart', 'phoniebox-rfid-reader.service']); break;
+        act(['restartrfid'], true); break;
     default: fail('Unknown setting');
     }
     out(['ok' => true]);
@@ -572,31 +567,31 @@ case 'wifi_add':
     $prio = int_in($b['prio'] ?? 0, 0, 100, 'priority');
     if ($ssid === '' || strlen($ssid) > 32) fail('SSID must be 1 to 32 characters');
     if (strlen($pass) < 8 || strlen($pass) > 63) fail('Password must be 8 to 63 characters');
-    sudo(['bash', '-c', 'source "$0"; add_wireless_network "$@"', WIFI_HELPER, 'wlan0', $ssid, $pass, (string)$prio]);
-    sudo(['wpa_cli', '-i', 'wlan0', 'reconfigure']);
+    if (preg_match('/[\x00-\x1f]/', $ssid . $pass)) fail('Bad characters');
+    act(['wifiadd'], true, "$ssid\n$pass\n$prio\n");
     out(['ok' => true]);
 
 case 'wifi_remove':
     $ssid = (string)($b['ssid'] ?? '');
-    if ($ssid === '') fail('Bad SSID');
-    sudo(['bash', '-c', 'source "$0"; remove_wireless_network "$1"', WIFI_HELPER, $ssid]);
+    if ($ssid === '' || preg_match('/[\x00-\x1f]/', $ssid)) fail('Bad SSID');
+    act(['wifiremove'], true, "$ssid\n");
     out(['ok' => true]);
 
 case 'bt_pair':
     $c = ($b['mode'] ?? 'start') === 'stop' ? 'stop' : 'start';
-    sudo(['/usr/local/bin/bt-pairing.sh', $c]);
+    act([$c === 'stop' ? 'btstop' : 'btstart'], true);
     out(['ok' => true]);
 
 case 'bt_forget':
     $mac = (string)($b['mac'] ?? '');
     if (!preg_match('/^[0-9A-F:]{17}$/i', $mac)) fail('Bad address');
-    sudo(['bluetoothctl', 'remove', $mac]);
+    act(['btforget', $mac], true);
     out(['ok' => true]);
 
 case 'power':
     $c = $b['cmd'] ?? '';
     if (!in_array($c, ['shutdown', 'reboot'], true)) fail('Unknown command');
-    bg([SCRIPTS . '/playout_controls.sh', '-c=' . $c]);
+    act([$c], true);
     out(['ok' => true]);
 
 default:
