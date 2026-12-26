@@ -27,6 +27,17 @@ Then:
 - Buttons use `settings/gpio_settings.ini`.
 - Tailscale is not included.
 
+## Replacing an original RPi-Jukebox-RFID install
+
+Make an SD card image first. Copy `remove.sh` to `/home/pi`, then:
+
+```bash
+sudo bash remove.sh         # preview
+sudo bash remove.sh --yes   # do it
+```
+
+It prints the next steps. Use those in place of the clone step above.
+
 ## Update
 
 ```bash

@@ -24,7 +24,13 @@ id pi >/dev/null 2>&1 || die "User 'pi' is missing."
 as_pi sudo -n true 2>/dev/null || die "User 'pi' needs sudo without a password."
 
 WM=n; BT=n
-if ask "Install the WM8960 sound card driver?"; then WM=y; fi
+SOUND=n   # y = the WM8960 card is used
+if [ -d /etc/wm8960-soundcard ] && dkms status 2>/dev/null | grep wm8960 | grep "$(uname -r)" | grep -q installed; then
+    echo "WM8960 driver found, keeping it."
+    SOUND=y
+elif ask "Install the WM8960 sound card driver?"; then
+    WM=y; SOUND=y
+fi
 if ask "Set up Bluetooth (phone to box)?"; then BT=y; fi
 
 # ---------- packages ----------
@@ -72,7 +78,7 @@ as_pi bash scripts/inc.writeGlobalConfig.sh
 # ---------- music player and file sharing ----------
 step "Music player (MPD)"
 sed "s|%DIRaudioFolders%|$AUDIO|" misc/sampleconfigs/mpd.conf.sample > /etc/mpd.conf
-if [ $WM = y ]; then
+if [ $SOUND = y ]; then
     sed -i 's|^\(\s*\)mixer_control.*|\1mixer_control   "Speaker"\n\1mixer_device    "hw:wm8960soundcard"|' /etc/mpd.conf
 else
     sed -i 's|^\(\s*\)mixer_control.*|\1mixer_type      "software"|' /etc/mpd.conf
